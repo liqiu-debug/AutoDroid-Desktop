@@ -337,8 +337,6 @@ def test_sync_tasks_isolates_bad_task_from_batch():
 
 def test_local_serials_parses_adb_devices_output(monkeypatch):
     """adb devices 输出解析：仅 state=device 的 serial 入集合。"""
-    import subprocess
-
     from engine import adb_scan
 
     class _Proc:
@@ -361,8 +359,6 @@ def test_local_serials_parses_adb_devices_output(monkeypatch):
 
 def test_local_serials_unknown_when_adb_missing_or_failing(monkeypatch):
     """adb 缺失/命令失败 → None（未知清单，调用方 fail-open 不过滤）。"""
-    import subprocess
-
     from engine import adb_scan
 
     monkeypatch.setattr(adb_scan, "find_adb_path", lambda explicit=None: None)
