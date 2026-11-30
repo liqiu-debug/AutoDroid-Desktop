@@ -60,6 +60,39 @@ LOCAL_REPLAY_READY_POLL_SEC = 0.2
 LOCAL_REPORTS_DIR_NAME = "fastbot_reports"
 LOCAL_REPORTS_RETAIN_DAYS = 7
 
+_active_local_runs: Dict[int, Dict[str, Any]] = {}
+_active_runs_lock = threading.Lock()
+
+
+def stop_local_fastbot_run(task_id: int) -> bool:
+    """触发本机正在执行的 Fastbot 任务中止；若本机无该活跃任务返回 False。"""
+    with _active_runs_lock:
+        entry = _active_local_runs.get(int(task_id))
+        if not entry:
+            return False
+        stop_flag = entry.get("stop_flag")
+        loop = entry.get("loop")
+        cancel_event = entry.get("cancel_event")
+    if stop_flag is not None:
+        stop_flag.set()
+    if loop is not None and cancel_event is not None:
+        try:
+            loop.call_soon_threadsafe(cancel_event.set)
+        except RuntimeError:
+            pass
+    return True
+
+
+async def _kill_remote_monkey_local(device_serial: str) -> None:
+    try:
+        await _adb_shell(
+            device_serial,
+            "pkill -f com.android.commands.monkey.Monkey 2>/dev/null || true",
+            timeout=5,
+        )
+    except Exception as exc:
+        logger.warning("终止设备端 Monkey 进程失败（忽略）: %s", exc)
+
 
 def _pct(source: Dict[str, Any], key: str, default: int) -> int:
     """事件配比百分比：缺省/非法取默认，0 就是 0（旧写法 `or 默认值` 会把 0 变回默认）。"""
@@ -220,6 +253,7 @@ async def run_fastbot_local(
     task_id: int = 0,
     enable_local_replay: bool = True,
     report_dir: Optional[str] = None,
+    stop_flag: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """轻量档本地采集（对齐 run_fastbot_task 的监控协程 + Monkey 主进程编排）。
 
@@ -252,7 +286,20 @@ async def run_fastbot_local(
     crash_events: List[Dict[str, Any]] = []
     stop_event = asyncio.Event()
     abort_event = asyncio.Event()
+    cancel_event = asyncio.Event()
+    cancelled = False
     should_abort = not ignore_crashes
+    if stop_flag is not None and stop_flag.is_set():
+        cancel_event.set()
+    if task_id:
+        loop = asyncio.get_running_loop()
+        with _active_runs_lock:
+            entry = _active_local_runs.get(int(task_id))
+            if entry is not None:
+                entry["loop"] = loop
+                entry["cancel_event"] = cancel_event
+                if entry.get("stop_flag") is not None and entry["stop_flag"].is_set():
+                    cancel_event.set()
 
     replay_started = False
     replay_dir = str(report_dir or "")
@@ -334,36 +381,61 @@ async def run_fastbot_local(
         )
     )
 
+    bridge_task: Optional[asyncio.Task] = None
+    if stop_flag is not None and not cancel_event.is_set():
+        async def _bridge_stop_flag() -> None:
+            while not stop_event.is_set() and not cancel_event.is_set():
+                if stop_flag.is_set():
+                    cancel_event.set()
+                    return
+                await asyncio.sleep(0.1)
+
+        bridge_task = asyncio.create_task(_bridge_stop_flag())
+
     try:
-        # T5：exec 参数数组（不经宿主 shell）；monkey_cmd 整串交设备侧 shell 解释
-        monkey_proc = await asyncio.create_subprocess_exec(
-            resolve_adb_binary(), "-s", device_serial, "shell", monkey_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        monkey_comm = asyncio.create_task(monkey_proc.communicate())
-        abort_wait = asyncio.create_task(abort_event.wait())
-        done, pending = await asyncio.wait(
-            {monkey_comm, abort_wait},
-            timeout=duration + 60,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if abort_wait in done:
-            logger.warning("检测到崩溃且容错策略为立即停止，正在终止 Monkey 进程")
-            monkey_proc.terminate()
-            try:
-                await asyncio.wait_for(monkey_proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                monkey_proc.kill()
-            monkey_comm.cancel()
-        elif monkey_comm not in done:
-            await _terminate_subprocess(monkey_proc)
-            logger.warning("Monkey 进程超时，已强制终止")
-            monkey_comm.cancel()
-        for task in pending:
-            task.cancel()
+        if cancel_event.is_set() or (stop_flag is not None and stop_flag.is_set()):
+            cancelled = True
+            logger.info("收到用户中止指令，跳过启动本地 Monkey 进程: task=%s", task_id)
+        else:
+            # T5：exec 参数数组（不经宿主 shell）；monkey_cmd 整串交设备侧 shell 解释
+            monkey_proc = await asyncio.create_subprocess_exec(
+                resolve_adb_binary(), "-s", device_serial, "shell", monkey_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            monkey_comm = asyncio.create_task(monkey_proc.communicate())
+            abort_wait = asyncio.create_task(abort_event.wait())
+            cancel_wait = asyncio.create_task(cancel_event.wait())
+            done, pending = await asyncio.wait(
+                {monkey_comm, abort_wait, cancel_wait},
+                timeout=duration + 60,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_wait in done:
+                cancelled = True
+                logger.info("收到用户中止指令，正在终止本地 Fastbot 任务: task=%s", task_id)
+                await _terminate_subprocess(monkey_proc)
+                await _kill_remote_monkey_local(device_serial)
+                monkey_comm.cancel()
+            elif abort_wait in done:
+                logger.warning("检测到崩溃且容错策略为立即停止，正在终止 Monkey 进程")
+                monkey_proc.terminate()
+                try:
+                    await asyncio.wait_for(monkey_proc.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    monkey_proc.kill()
+                monkey_comm.cancel()
+            elif monkey_comm not in done:
+                await _terminate_subprocess(monkey_proc)
+                logger.warning("Monkey 进程超时，已强制终止")
+                monkey_comm.cancel()
+            for task in pending:
+                task.cancel()
     finally:
         stop_event.set()
+        if bridge_task is not None and not bridge_task.done():
+            bridge_task.cancel()
+            await asyncio.gather(bridge_task, return_exceptions=True)
         try:
             await asyncio.wait_for(
                 asyncio.gather(*monitor_tasks, return_exceptions=True),
@@ -394,6 +466,8 @@ async def run_fastbot_local(
     summary["local_replay_status"] = replay_status
     if replay_error:  # 健康时不留噪音字段
         summary["local_replay_error"] = replay_error
+    if cancelled:
+        summary["aborted_by_user"] = True
     degraded = ["jank_frame_monitor"]
     if enable_local_replay and not replay_started:
         degraded.append("local_replay")
@@ -459,11 +533,21 @@ def run_and_report(
     weights = dict(event_weights or {})
     task_upstream = upstream if upstream is not None else config_store.get_upstream() or ""
     task_headers = dict(auth_headers)
+    stop_flag = threading.Event()
+    with _active_runs_lock:
+        _active_local_runs[int(task_id)] = {
+            "stop_flag": stop_flag,
+            "loop": None,
+            "cancel_event": None,
+            "device_serial": device_serial,
+        }
 
     def _thread_main() -> None:
         try:
             _run_and_finish()
         finally:
+            with _active_runs_lock:
+                _active_local_runs.pop(int(task_id), None)
             device_busy.release(device_serial)  # 收尾出任何异常都不能把设备一直占着
 
     def _run_and_finish() -> None:
@@ -492,6 +576,7 @@ def run_and_report(
                     enable_local_replay=enable_local_replay,
                     weights=weights,
                     report_dir=str(local_report_dir(task_id)),
+                    stop_flag=stop_flag,
                 )
             else:
                 report = asyncio.run(
@@ -511,6 +596,7 @@ def run_and_report(
                         task_id=task_id,
                         enable_local_replay=enable_local_replay,
                         report_dir=str(local_report_dir(task_id)),
+                        stop_flag=stop_flag,
                     )
                 )
         except Exception as exc:
@@ -523,6 +609,10 @@ def run_and_report(
             }
 
         summary = report.get("summary") or {}
+        if status == "COMPLETED" and (stop_flag.is_set() or summary.get("aborted_by_user")):
+            status = "ABORTED"
+            summary["aborted_by_user"] = True
+            report["summary"] = summary
         with CloudBridge(upstream=task_upstream, auth_headers=task_headers) as bridge:
             if report.get("crash_events"):
                 # 回放视频随报告一并云端化：报告在任何入口都能直接播放

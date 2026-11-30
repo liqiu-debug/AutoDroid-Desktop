@@ -856,3 +856,91 @@ def test_client_fastbot_payload_fields_match_platform(model_name):
         "ClientFastbotFinish": {"client_instance_id", "attempt", "claim_token"},
     }
     assert _MIRRORS[model_name] | startup_extensions.get(model_name, set()) == _ast_model_fields(model_name)
+
+
+# --------------------------- 本地中止 --------------------------- #
+
+def test_stop_local_fastbot_run_aborts_active_task_and_finishes_aborted(monkeypatch):
+    started = threading.Event()
+    finished_event = threading.Event()
+    finished_payloads: List[Dict[str, Any]] = []
+    monkey_calls: List[str] = []
+
+    class _LongProc:
+        returncode = None
+
+        async def communicate(self):
+            await asyncio.sleep(30)
+            return b"", b""
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            return 0
+
+    async def _push(serial):
+        return None
+
+    async def _adb_shell(serial, cmd, timeout=None):
+        monkey_calls.append(cmd)
+        return ""
+
+    async def _monitor_logcat(serial, package, stop_event, crash_events, capture_log, **kwargs):
+        await stop_event.wait()
+
+    async def _monitor_perf(serial, package, stop_event, perf_data, interval=10):
+        await stop_event.wait()
+
+    async def _create_subprocess_exec(*args, **kwargs):
+        started.set()
+        return _LongProc()
+
+    def _finish(self, task_id, payload):
+        finished_payloads.append((task_id, payload))
+        finished_event.set()
+        return {"task_id": task_id, "status": payload["status"]}
+
+    monkeypatch.setattr(fastbot_monkey, "push_fastbot_assets", _push)
+    monkeypatch.setattr(fastbot_service, "_adb_shell", _adb_shell)
+    monkeypatch.setattr(fastbot_logcat, "_monitor_logcat", _monitor_logcat)
+    monkeypatch.setattr(fastbot_perf, "_monitor_performance", _monitor_perf)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _create_subprocess_exec)
+    monkeypatch.setattr("engine.adb_scan.find_adb_path", lambda explicit=None: "/resolved/adb")
+    monkeypatch.setattr(cloud_bridge.CloudBridge, "finish_client_fastbot", _finish)
+
+    fastbot_service.run_and_report(
+        task_id=77,
+        auth_headers={},
+        device_serial="USB1",
+        package_name="com.x",
+        duration=60,
+        throttle=500,
+        ignore_crashes=True,
+        capture_log=True,
+        enable_performance_monitor=True,
+        enable_local_replay=False,
+    )
+    assert started.wait(timeout=5), "Fastbot 子进程未按预期启动"
+    assert fastbot_service.stop_local_fastbot_run(77) is True
+    assert finished_event.wait(timeout=5), "中止后未触发 finish 收尾"
+    tid, payload = finished_payloads[0]
+    assert tid == 77
+    assert payload["status"] == "ABORTED"
+    assert payload["report"]["summary"]["aborted_by_user"] is True
+    assert any("pkill -f com.android.commands.monkey.Monkey" in cmd for cmd in monkey_calls)
+
+
+def test_stop_fastbot_route_intercepts_local_or_proxies_cloud(client, mock_cloud, monkeypatch):
+    monkeypatch.setattr(fastbot_service, "stop_local_fastbot_run", lambda tid: tid == 99)
+    local_res = client.post("/api/fastbot/tasks/99/stop")
+    assert local_res.status_code == 200
+    assert local_res.json()["cancel_requested"] is True
+    assert not [r for r in mock_cloud.requests if "/stop" in r["path"]]
+
+    proxy_res = client.post("/api/fastbot/tasks/100/stop")
+    assert proxy_res.status_code == 404  # _MockCloud 未处理 /stop，证明已按未命中本机反代到云端
+    assert any(r["path"].endswith("/api/fastbot/tasks/100/stop") for r in mock_cloud.requests)

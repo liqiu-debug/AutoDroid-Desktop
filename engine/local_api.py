@@ -1141,6 +1141,32 @@ async def run_fastbot_task_local(request: Request, payload: FastbotRunPayload) -
         return JSONResponse(content=created)
 
 
+@router.post("/api/fastbot/tasks/{task_id}/stop")
+@router.post("/fastbot/tasks/{task_id}/stop", include_in_schema=False)
+async def stop_fastbot_task_local(task_id: int, request: Request) -> Response:
+    """POST /api/fastbot/tasks/{id}/stop：若本机正在执行该任务则就地中止，否则反代云端。"""
+    from engine.core import fastbot_service
+    from engine.proxy import proxy_request
+
+    if fastbot_service.stop_local_fastbot_run(task_id):
+        return JSONResponse(
+            content={
+                "success": True,
+                "id": task_id,
+                "status": "RUNNING",
+                "cancel_requested": True,
+                "message": "已发送中止信号，正在回收本机设备与已采集数据",
+            }
+        )
+    upstream = _upstream_base(request)
+    if not upstream:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "未配置上游服务器（请先在登录页填写服务器地址）"},
+        )
+    return await proxy_request(request.app.state.http, request, upstream)
+
+
 # --------------------------------------------------------------------------- #
 #  兼容性任务创建（升级后链路回放 / installed_replay 已随智能巡检下线）
 #  - POST /api/compatibility/runs  通用创建（多设备矩阵/对比等）原样反代云端；
